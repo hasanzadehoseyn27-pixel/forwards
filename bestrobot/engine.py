@@ -29,6 +29,12 @@ TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 STUCK_STREAK = 4
 # هر مبدا حداکثر هر چند ثانیه یک بار برای «پیام پاک‌شده» بررسی شود
 EXISTS_CHECK_SECONDS = 240
+# ثبت خودکار عضویت ربات‌ها در مقصدها (جایگزین اجرای دستی bots-sync):
+# مقصدی که هنوز هیچ ربات عضوی برایش ثبت نشده اول بعد از ۲ دقیقه و بعد با فاصله‌ی دو برابر
+# (حداکثر ۳۰ دقیقه) دوباره چک می‌شود؛ همه‌ی مقصدها هم هر ۶ ساعت یک بار تازه می‌شوند.
+MEMBERSHIP_RETRY_FIRST_SECONDS = 120
+MEMBERSHIP_RETRY_MAX_SECONDS = 1800
+MEMBERSHIP_FULL_REFRESH_SECONDS = 6 * 3600
 
 
 class ForwardEngine:
@@ -70,6 +76,7 @@ class ForwardEngine:
             asyncio.create_task(self.repeat_scheduler_loop(), name="repeat-scheduler"),
             asyncio.create_task(self.scheduled_starts_loop(), name="scheduled-starts"),
             asyncio.create_task(self.watchdog_loop(), name="watchdog"),
+            asyncio.create_task(self.membership_sync_loop(), name="membership-sync"),
         ]
         for index in range(self.settings.worker_count):
             self.tasks.append(asyncio.create_task(self.worker_loop(f"worker-{index + 1}"), name=f"worker-{index + 1}"))
@@ -519,6 +526,75 @@ class ForwardEngine:
             log.exception("خطای ارسال job %s", job_ids[0])
 
     # ------------------------------------------------------------ bot pool
+
+    async def membership_sync_loop(self) -> None:
+        """عضویت ربات‌های استخر در مقصدها را خودکار ثبت می‌کند (همان کاری که دستور bots-sync دستی می‌کرد).
+
+        فقط از خود ربات‌ها با getChatMember می‌پرسد؛ هیچ کاری با اکانت نمی‌کند، پس خطر محدود
+        شدن اکانت ندارد. ربات‌ها را به گروه اضافه نمی‌کند (آن کار bots-join است)؛ فقط وقتی
+        ربات‌ها در گروه عضو شدند، خودش می‌فهمد و ثبت می‌کند.
+        با AUTO_BOT_SYNC=0 در .env خاموش می‌شود."""
+        if self.pool is None or self.settings.is_rubika:
+            return
+        if os.getenv("AUTO_BOT_SYNC", "1").strip().lower() in {"0", "false", "no", "off"}:
+            log.info("ثبت خودکار عضویت ربات‌ها خاموش است (AUTO_BOT_SYNC=0).")
+            return
+        schedule: dict[int, tuple[int, int]] = {}  # مقصد -> (زمان چک بعدی، فاصله‌ی فعلی)
+        last_full = 0
+        while not self.stop_event.is_set():
+            try:
+                full = now_ts() - last_full >= MEMBERSHIP_FULL_REFRESH_SECONDS
+                await self.sync_membership_once(schedule, full)
+                if full:
+                    last_full = now_ts()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("خطا در ثبت خودکار عضویت ربات‌ها")
+            await asyncio.sleep(60)
+
+    async def sync_membership_once(self, schedule: dict[int, tuple[int, int]], full: bool = False) -> None:
+        for dest in self.db.all_destinations():
+            dest_id = int(dest["id"])
+            has_members = bool(self.db.joined_bots(dest_id))
+            if not full:
+                if has_members:
+                    continue
+                if now_ts() < schedule.get(dest_id, (0, MEMBERSHIP_RETRY_FIRST_SECONDS))[0]:
+                    continue
+            joined, newly = await self._sync_destination_membership(dest)
+            if joined:
+                schedule.pop(dest_id, None)
+            else:
+                delay = schedule.get(dest_id, (0, MEMBERSHIP_RETRY_FIRST_SECONDS // 2))[1]
+                delay = min(max(delay * 2, MEMBERSHIP_RETRY_FIRST_SECONDS), MEMBERSHIP_RETRY_MAX_SECONDS)
+                schedule[dest_id] = (now_ts() + delay, delay)
+            if newly:
+                log.info("مقصد %s: عضویت %s ربات به‌صورت خودکار ثبت شد (جمع ربات‌های عضو: %s).", dest["peer"], newly, joined)
+
+    async def _sync_destination_membership(self, destination) -> tuple[int, int]:
+        """(تعداد ربات‌های عضو، تعداد ثبت‌شده‌ی تازه). خطای موقت هیچ ثبتی را عوض نمی‌کند."""
+        assert self.pool is not None
+        dest_id = int(destination["id"])
+        peer = str(destination["peer"]).strip()
+        chat: int | str = int(peer) if peer.lstrip("-").isdigit() else "@" + normalize_peer(peer)
+        bots = [b for b in self.pool.bots if b.alive]
+        results = await asyncio.gather(*(self.pool.is_member(b, chat) for b in bots), return_exceptions=True)
+        joined = newly = 0
+        for bot, is_member in zip(bots, results):
+            if isinstance(is_member, BaseException):
+                continue
+            previous = self.db.get_membership(bot.username, dest_id)
+            if is_member is True:
+                joined += 1
+                if previous != "joined":
+                    self.db.set_membership(bot.username, dest_id, "joined", "auto-sync")
+                    newly += 1
+            elif is_member is False and previous == "joined":
+                # تلگرام صریحاً گفته عضو نیست (خارج شده/بیرون شده)
+                self.db.set_membership(bot.username, dest_id, "left", "auto-sync: دیگر عضو نیست")
+            # None: گروه برای ربات دیده نمی‌شود؛ وضعیت قبلی دست نمی‌خورد
+        return joined, newly
 
     def _dest_uses_pool(self, destination) -> bool:
         """یک مقصد فقط وقتی با ربات‌ها ارسال می‌شود که:
