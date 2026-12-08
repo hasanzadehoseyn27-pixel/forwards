@@ -77,6 +77,7 @@ class ForwardEngine:
             asyncio.create_task(self.scheduled_starts_loop(), name="scheduled-starts"),
             asyncio.create_task(self.watchdog_loop(), name="watchdog"),
             asyncio.create_task(self.membership_sync_loop(), name="membership-sync"),
+            asyncio.create_task(self.diagnostics_loop(), name="diagnostics"),
         ]
         for index in range(self.settings.worker_count):
             self.tasks.append(asyncio.create_task(self.worker_loop(f"worker-{index + 1}"), name=f"worker-{index + 1}"))
@@ -330,6 +331,92 @@ class ForwardEngine:
             except Exception:
                 log.exception("خطا در روشن‌کردن زمان‌بندی‌شده گروه‌ها")
             await asyncio.sleep(5)
+
+    async def diagnostics_loop(self) -> None:
+        """فقط‌خواندنی: هر DIAG_INTERVAL_SECONDS (پیش‌فرض ۳۰۰) خلاصه‌ی وضعیت صف را در لاگ
+        می‌نویسد تا بشود فهمید چرا کانال‌ها یا مقصدی فوروارد نمی‌شود. با DIAG_LOG=0 خاموش می‌شود.
+        هیچ‌چیز را عوض نمی‌کند و خطایش هرگز موتور را نمی‌اندازد."""
+        if os.getenv("DIAG_LOG", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return
+        try:
+            interval = max(60, int(os.getenv("DIAG_INTERVAL_SECONDS", "300")))
+        except ValueError:
+            interval = 300
+        await asyncio.sleep(30)
+        while not self.stop_event.is_set():
+            try:
+                self._log_diagnostics()
+            except Exception:  # noqa: BLE001
+                log.exception("تشخیص: خطا در تهیه‌ی گزارش (موتور ادامه می‌دهد)")
+            await asyncio.sleep(interval)
+
+    def _log_diagnostics(self) -> None:
+        now = now_ts()
+        lines = ["تشخیص ▸ وضعیت صف:"]
+        rows = self.db.fetchall(
+            """
+            SELECT e.peer AS dest, j.source_id AS source_id,
+                   SUM(j.status='pending') AS pending,
+                   SUM(j.status='pending' AND j.run_after<=?) AS due_now,
+                   SUM(j.status='running') AS running,
+                   MIN(CASE WHEN j.status='pending' THEN j.run_after END) AS oldest_run_after
+            FROM send_jobs j JOIN entities e ON e.id=j.destination_id
+            WHERE j.status IN ('pending','running')
+            GROUP BY e.peer, j.source_id
+            ORDER BY pending DESC
+            LIMIT 40
+            """,
+            (now,),
+        )
+        if not rows:
+            lines.append("  صف خالی است (هیچ پیام منتظر یا در حال ارسال نیست).")
+        for r in rows:
+            src = self.db.fetchone("SELECT peer FROM entities WHERE id=?", (int(r["source_id"]),))
+            err = self.db.fetchone(
+                "SELECT last_error, COUNT(*) AS c FROM send_jobs WHERE status='pending' AND source_id=? "
+                "AND destination_id=(SELECT id FROM entities WHERE peer=? AND kind='destination' LIMIT 1) "
+                "AND last_error IS NOT NULL GROUP BY last_error ORDER BY c DESC LIMIT 1",
+                (int(r["source_id"]), str(r["dest"])),
+            )
+            lag = ""
+            if r["oldest_run_after"] and int(r["oldest_run_after"]) < now:
+                lag = f"، قدیمی‌ترین {now - int(r['oldest_run_after'])}s است که آماده است"
+            reason = f" | علت: {str(err['last_error'])[:120]}" if err and err["last_error"] else ""
+            lines.append(
+                f"  {src['peer'] if src else r['source_id']} → {r['dest']}: منتظر={r['pending']} "
+                f"(آماده={r['due_now']}){lag}، در حال ارسال={r['running']}{reason}"
+            )
+
+        running = self.db.fetchall(
+            "SELECT j.locked_by AS w, e.peer AS dest, COUNT(*) AS n, MIN(j.updated_at) AS since "
+            "FROM send_jobs j JOIN entities e ON e.id=j.destination_id WHERE j.status='running' "
+            "GROUP BY j.locked_by, e.peer"
+        )
+        for r in running:
+            lines.append(f"  کارگر {r['w']} روی {r['dest']}: {r['n']} پیام، {now - int(r['since'])}s است که مشغول است")
+        if len(running) >= self.settings.worker_count:
+            lines.append("  ⚠ همه‌ی کارگرها مشغول‌اند؛ کار تازه‌ی هر مقصد دیگر باید صبر کند.")
+
+        floods = [(gid, until - now) for gid, until in self._group_flood_until.items() if until > now]
+        if floods:
+            lines.append("  ⚠ FloodWaitِ اکانت: " + "، ".join(f"گروه {g}: {int(w)}s" for g, w in floods)
+                         + " (در این مدت پیام‌های تازه‌ی همه‌ی کانال‌ها منتقل نمی‌شوند)")
+        else:
+            lines.append("  FloodWaitِ اکانت: ندارد.")
+
+        if self.pool is not None:
+            limited, stuck = [], []
+            for bot in self.pool.bots:
+                active = [int(u - now) for u in getattr(bot, "flood_until", {}).values() if u > now]
+                if active:
+                    limited.append(f"{bot.label}({max(active)}s)")
+            for (bi, chat), n in self._flood_streak.items():
+                if n >= STUCK_STREAK:
+                    stuck.append(f"ربات{bi}@{chat}")
+            dead = [bot.label for bot in self.pool.bots if not bot.alive]
+            lines.append(f"  ربات‌ها: {len(self.pool.bots)} تا | در محدودیت ۴۲۹: {', '.join(limited) or 'هیچ'}"
+                         f" | گیرکرده: {', '.join(stuck) or 'هیچ'} | ناسالم: {', '.join(dead) or 'هیچ'}")
+        log.info("\n".join(lines))
 
     async def watchdog_loop(self) -> None:
         """هر چند دقیقه چک می‌کند کلاینت تلگرام واقعاً پاسخگوست یا فقط ظاهراً وصل است.
