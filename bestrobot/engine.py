@@ -830,9 +830,14 @@ class ForwardEngine:
         waiting: list = []
         need_relay: list = []
         waiting_holders: set[int] = set()
+        # فقط رباتی که برای «همین مقصد» قابل‌استفاده است نگه‌دارنده حساب می‌شود. اگر نسخه‌ی
+        # پیام فقط در پی‌وی رباتی باشد که از این گروه بیرون شده/بلاک شده/عضو ثبت‌نشده است،
+        # آن ربات هیچ‌وقت نمی‌فرستد؛ پس پیام باید با اکانت به یک ربات سالم منتقل شود،
+        # نه اینکه برای همیشه (هر ۱ ثانیه) عقب بیفتد.
+        usable_idx = {b.index for b in usable}
         for job in jobs:
             mid = int(job["telegram_message_id"])
-            owners = {bi: bm for bi, bm in holders.get(mid, [])}
+            owners = {bi: bm for bi, bm in holders.get(mid, []) if bi in usable_idx}
             free_owners = [bi for bi in owners if bi in free_idx]
             if free_owners:
                 pick = home.index if home.index in free_owners else max(
