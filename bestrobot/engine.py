@@ -129,9 +129,9 @@ class ForwardEngine:
                 if not message or not message.id:
                     continue
                 max_seen = max(max_seen, int(message.id))
-                if self._local_date(message.date) != today:
+                if message.date and (now_ts() - int(message.date.timestamp())) > 24 * 3600:
                     log.info(
-                        "پیام %s از %s مال قبل از امروز است؛ فوروارد نمی‌شود و دیگر هم بررسی نمی‌شود.",
+                        "پیام %s از %s قدیمی‌تر از ۲۴ ساعت است؛ فوروارد نمی‌شود و دیگر هم بررسی نمی‌شود.",
                         message.id,
                         peer,
                     )
@@ -906,12 +906,23 @@ class ForwardEngine:
                 log.exception("خطا هنگام انتقال پیام به %s: %s", bot.label, exc)
 
             if gone:
-                gone_jobs = [j for j in need_relay if int(j["telegram_message_id"]) in gone]
-                self._fail_permanently(
-                    gone_jobs, f"پیام در مبدا {source_peer} قابل فوروارد نیست (احتمالاً حذف شده) — دیگر تلاش نمی‌شود"
-                )
-                need_relay = [j for j in need_relay if int(j["telegram_message_id"]) not in gone]
-                log.warning("%s پیام از %s قابل فوروارد نبود (احتمالاً حذف شده)؛ کنار گذاشته شد.", len(gone_jobs), source_peer)
+                # قبل از حذف دائمی، مطمئن می‌شویم پیام واقعاً در مبدا پاک شده و فقط تایم‌اوت getUpdates نبوده است
+                truly_gone: set[int] = set()
+                try:
+                    gone_list = sorted(gone)
+                    found = await self.client.get_messages(source_peer, ids=gone_list)
+                    for mid, msg in zip(gone_list, found):
+                        if msg is None or getattr(msg, "action", None) is not None:
+                            truly_gone.add(mid)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("بررسی وجود پیام‌های %s در %s نشد؛ دوباره امتحان می‌شوند: %s", len(gone), source_peer, exc)
+                if truly_gone:
+                    gone_jobs = [j for j in need_relay if int(j["telegram_message_id"]) in truly_gone]
+                    self._fail_permanently(
+                        gone_jobs, f"پیام در مبدا {source_peer} قابل فوروارد نیست (احتمالاً حذف شده) — دیگر تلاش نمی‌شود"
+                    )
+                    need_relay = [j for j in need_relay if int(j["telegram_message_id"]) not in truly_gone]
+                    log.warning("%s پیام از %s قابل فوروارد نبود (احتمالاً حذف شده)؛ کنار گذاشته شد.", len(gone_jobs), source_peer)
 
             unmapped = []
             for job in need_relay:

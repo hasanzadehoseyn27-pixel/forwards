@@ -27,7 +27,7 @@ def duplicate_key(text: str | None) -> str | None:
     return t if len(t) >= 20 else None
 
 
-DEFAULT_BANNED_WORDS = ["تمام", "برکت", "مصیبت", "تسلیت"]
+DEFAULT_BANNED_WORDS = ["برکت", "مصیبت", "تسلیت"]
 
 
 class Database:

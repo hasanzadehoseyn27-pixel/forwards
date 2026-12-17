@@ -321,10 +321,13 @@ class BotPool:
             # پی‌وی ربات می‌فرستادیم ← اکانت FloodWait یک‌ساعته می‌گرفت.
             delivered = [mid for mid, res in zip(message_ids, result) if res is not None]
             unsure = not delivered
-            expected = message_ids if unsure else delivered
+            # حتی اگر Telethon فقط برای بعضی پیام‌ها آبجکت برگرداند و بقیه None باشند
+            # (missing message mappings)، خود تلگرام معمولاً همه‌ی پیام‌ها را به ربات
+            # تحویل داده است؛ پس همیشه منتظر کل message_ids می‌مانیم.
+            expected = message_ids
 
             received: list[dict] = []
-            deadline = time.monotonic() + (10 if unsure else 30)
+            deadline = time.monotonic() + (20 if (unsure or len(delivered) < len(message_ids)) else 30)
             while len(received) < len(expected):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
